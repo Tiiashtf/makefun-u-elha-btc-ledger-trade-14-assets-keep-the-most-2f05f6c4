@@ -8,7 +8,7 @@ decision: hold, buy pct, or sell pct.
 Strategy (see STRATEGY.md for the full note):
   * Per asset, a fast/slow EMA crossover on log closes decides the trend.
     Buy when the fast EMA rises clearly above the slow EMA; sell the whole
-    position when it falls back below, or when the price drops 2.5% under
+    position when it falls back below, or when the price drops 4% under
     the position's peak close (trailing stop).
   * A portfolio drawdown guard sells everything if total holdings fall 4%
     below their peak, and resets its peak once flat so it can re-enter.
@@ -58,7 +58,8 @@ class AssetState:
         self.qty = 0            # position, in 10^-12 units
         self.latest = 0         # latest close, pBTC per unit
         self.peak_close = 0     # highest close since entry
-        self.pending = None     # (side, amount): buy spend pBTC / sell qty
+        self.pending = None     # (side, amount, step): buy spend pBTC /
+                                # sell qty, and the step the order was decided
         self.exit_count = 0     # consecutive closes with trend under EXIT_EDGE
         self.slow_hist = []     # slow EMA after each close, for slope filter
 
@@ -98,12 +99,17 @@ class Bot:
             self.t0 = t
         return (t - self.t0) // 900_000
 
-    def apply_fill(self, asset, open_price):
+    def apply_fill(self, asset, open_price, step):
         st = self.assets[asset]
         if st.pending is None:
             return
-        side, amount = st.pending
+        side, amount, decided_step = st.pending
         st.pending = None
+        # An order fills only at its asset's next candle. If the asset had
+        # no candle at the next step, the replay rejects the order outright;
+        # a later line must not fill it.
+        if step != decided_step + 1:
+            return
         if side == "buy":
             qty = (after_fee(amount) * PBTC) // open_price
             if qty > 0:
@@ -126,7 +132,7 @@ class Bot:
         # Fills for orders decided on the previous step happen before this
         # step's first line; applying them here (per asset, at its open) is
         # equivalent because fills never interact across assets.
-        self.apply_fill(asset, open_price)
+        self.apply_fill(asset, open_price, step)
 
         st.latest = close_price
         log_close = math.log(close_price)
@@ -159,15 +165,15 @@ class Bot:
             # Holding (or about to be flat): exit on a confirmed trend turn,
             # trailing stop, or the portfolio guard.
             if self.guard:
-                return self.sell_all(asset)
+                return self.sell_all(asset, step)
             if trend is not None and trend < EXIT_EDGE:
                 st.exit_count += 1
             else:
                 st.exit_count = 0
             if st.exit_count >= EXIT_CONFIRM:
-                return self.sell_all(asset)
+                return self.sell_all(asset, step)
             if st.peak_close > 0 and close_price < st.peak_close * (1.0 - STOP_DROP):
-                return self.sell_all(asset)
+                return self.sell_all(asset, step)
             return {"action": "hold"}
 
         # Flat: enter only on a clear uptrend, warmed up, guard clear.
@@ -176,7 +182,7 @@ class Bot:
         # even in a window that trends down from the start.
         if (step == FORCED_BUY_STEP and asset == FORCED_BUY_ASSET
                 and not self.guard and st.pending is None):
-            st.pending = ("buy", (equity * FORCED_BUY_PCT) // 100)
+            st.pending = ("buy", (equity * FORCED_BUY_PCT) // 100, step)
             return {"action": "buy", "pct": FORCED_BUY_PCT}
         if self.guard or step < WARMUP or step > LAST_BUY_STEP:
             return {"action": "hold"}
@@ -192,10 +198,10 @@ class Bot:
         pct = min(BUY_PCT, max_pct)
         if pct < MIN_PCT:
             return {"action": "hold"}
-        st.pending = ("buy", (equity * pct) // 100)
+        st.pending = ("buy", (equity * pct) // 100, step)
         return {"action": "buy", "pct": pct}
 
-    def sell_all(self, asset):
+    def sell_all(self, asset, step):
         st = self.assets[asset]
         if st.qty <= 0 and not (st.pending is not None and st.pending[0] == "buy"):
             return {"action": "hold"}
@@ -204,7 +210,7 @@ class Bot:
             return {"action": "hold"}
         # Selling 100% of holdings always closes the whole position: the
         # replay caps the quantity at what the position holds.
-        st.pending = ("sell", st.qty)
+        st.pending = ("sell", st.qty, step)
         return {"action": "sell", "pct": 100}
 
 
